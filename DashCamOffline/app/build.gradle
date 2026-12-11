@@ -1,0 +1,19 @@
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'com.wj.dashcam'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.wj.dashcam'
+        minSdk 26
+        targetSdk 34
+        versionCode 32
+        versionName '2.8'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">离线行车记录仪</string>
+    <string name="noti_title">离线行车记录仪</string>
+    <string name="noti_text">后台录像中 · 点击返回</string>
+    <string name="noti_stop">停止录像</string>
+</resources>

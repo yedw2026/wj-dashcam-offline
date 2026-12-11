@@ -1,0 +1,29 @@
+# 本机 SDK 路径（必须不提交）
+local.properties
+
+# Gradle / 构建产物
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# 签名密钥
+*.jks
+*.keystore
+
+# 行车录像与事件数据（含隐私，禁止提交）
+Events/
+*.dat
+*.srt
+*.mp4
+
+# 系统
+.DS_Store
+Thumbs.db

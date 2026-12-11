@@ -1,0 +1,970 @@
+离线行车记录仪 —— 程序流程块与维护说明
+================================================
+版本 1.9  |  2026-11-30  |  全部本地运行，无网络请求
+v1.9 核心改动：详细数据从独立文件改为藏进 .dat 尾部 free box；Dashcam 目录只保留
+     .dat（视频+全部内嵌数据）与 .srt（明文仅时间+车速）两类文件。见附录第 35 条。
+v1.2 新增：碰撞检测 + 紧急提前封存（CrashDetector / Events 独立目录）
+v1.3 新增：防抖稳定（StabUtil，OIS 优先 / EIS 其次）+ 彩色醒目录像状态
+v1.6 新增：横竖屏选项 + 交通方式碰撞参数 + 华为"只有音频"兼容修复
+v1.6.2：取消横竖屏选项，改为自适应（随手机横放/竖放自动切换，见 DashcamService.orientationHint）
+v1.6.3 新增：无穷远对焦锁定（FocusUtil），防挡风玻璃/近物把焦点拉走致远处发虚
+v1.6.4 修复：MediaRecorder 设置顺序改为 Android 官方规范（华为码率被重置的根因）
+v1.6.5 修复：华为码率仍 36 Mbps 的根治 —— 改用 MediaCodec + MediaMuxer 底层编码
+v1.7 新增：卫星授时（NMEA）—— 无网无卡关机丢时钟时，字幕/CSV 仍写真实北京时间
+v1.7.1 新增：程序 LOGO（WJ 橙青标）—— 透明背景抠图 + 全密度图标 + Android 8+ 自适应图标
+v1.8.2 新增：首次启动强制免责声明+编制环境说明(须勾选完全同意) / 界面说明折叠隐藏
+v1.8.1 修复：v1.8 真机回传暴露两处 —— ①简单SRT未生效(GpsLogger传错布尔) ②导出后缀被MediaStore补成.dat.mp4/.wj.txt
+v1.8 四项改动：视频后缀 .dat / 导出默认关+专用按钮 / 设置点击进入 / 字幕双格式(srt简+wj详)
+v1.7.4 修复：音轨空壳（无 stsd/esds）—— addTrack 太早，须在 FORMAT_CHANGED 后取真实格式
+v1.7.3 修复：音频轨空样本 —— AAC drain 全放在录制结束后，边录边排空才有效
+v1.7.2 修复：MP4 文件 0 字节 —— MediaCodec 封装器死锁（await 与 addTrack 互相等待）
+
+附录：版本变更
+v1.0 基础录像 / 定位 / 自启 / 导出
+v1.1 外挂 SRT 字幕（车速 + 坐标 + 卫星数）
+v1.2 碰撞检测 + Events 独立封存目录
+v1.3 防抖稳定 + 红色闪烁状态横幅 + 通知图标着色
+v1.4 录完自动导出到「下载/Dashcam」+ .exported 标记防重复
+v1.5 修正 CSV 时间戳：旧版标 Z（UTC）却写本地时间，现改 local_time 本地时间
+v1.6 横竖屏选项 + 交通方式（汽车/电动车/自行车/步行）碰撞分档 +
+     华为/荣耀"只有音频"修复：EIS 默认关 + 兼容模式（720P/不锁帧率）+ 每段视频轨自检自动降级
+v1.6.1 修复华为"竖条纹"：v1.6 兼容模式 pickSize 选到 720x720 非标准尺寸，
+       相机 stride 与编码器不符→画面成彩色竖条纹。改：尺寸白名单（只认 16:9/4:3）+ 竖屏
+       靠 orientationHint 旋转不换宽高 + VideoProbe 读 tkhd 宽高检测畸形尺寸
+
+
+一、模块清单（按调用顺序）
+------------------------------------------------
+[01] MainActivity.java          界面与权限入口
+     作用：申请相机/录音/定位/通知权限；显示状态；读写预设；手动启停；导出文件；
+           查看已封存碰撞事件
+     进入：用户点图标
+     出去：启动 DashcamService（START / STOP）
+     依赖：Config / Storage / ChargeJobService / ExportUtil / CrashDetector
+
+[02] Config.java                预设参数中心
+     作用：SharedPreferences 存 18 项参数（分段时长/画质/录音/轨迹/字幕/开机自启/
+           插电自启/容量上限/屏幕常亮/碰撞开关/碰撞灵敏度/是否连带前一段/OIS 开关/
+           自动导出开关/交通方式/EIS 开关/相机兼容模式）
+           （v1.6.2 起删除画面方向配置：方向自适应，不存该项）
+     特点：任何模块只读它，不直接读系统设置；改参数只改这里一个 Key
+
+[03] BootReceiver.java          开机自启广播
+     作用：收到 BOOT_COMPLETED / QUICKBOOT_POWERON / 应用升级完成 → 拉起服务
+     出去：DashcamService(START) + ChargeJobService.schedule()
+     注意：必须先在界面授权一次，否则系统不给广播
+
+[04] ChargeJobService.java      插电触发
+     作用：JobScheduler 监听"正在充电" → 拉起服务（开机自启的补充通道）
+     出去：DashcamService(START)
+
+[05] DashcamService.java        主服务（核心）
+     内部再分 7 个流程块：
+       5a 前台通知块    createChannel / startAsForeground / updateNoti（常驻 LOW）
+       5b 碰撞告警块    createEventChannel / notifyEvent（独立 HIGH 渠道 + 震动）
+       5c 唤醒锁块      acquireLocks / releaseLocks（CPU + 屏幕）
+       5d 碰撞响应块    startCrashDetector / stopCrashDetector / handleCrash
+       5e 分段调度块    scheduleSegment / segmentTask（到时切段）
+       5f 相机录像块    startOneSegment / pickCamera / pickSize / StabUtil.apply / releaseCamera
+           （防抖在 createCaptureRequest 阶段写入，优先级 OIS > EIS）
+       5g 生命周期块    onStartCommand / stopAll / onDestroy
+     出去：MP4 文件 + 调用 GpsLogger / CrashDetector / Storage.saveCrashEvent
+
+[06] GpsLogger.java             定位采集与双写
+     作用：注册 GPS + 网络定位 + GnssStatus；一次定位同时写两份：
+           CSV（原始数值）+ SRT（字幕文本）
+     时间：SRT 用 Location.getElapsedRealtimeNanos() 对齐录像起点，避免系统时间跳变；
+           CSV 用 local_time（本地时间，毫秒精度），v1.5 起不再误标 Z/UTC
+     新增：snapshot() 给事件报告提供最后定位/车速/卫星数；
+           markCrash() 在字幕时间轴插入碰撞标记
+
+[07] SrtLogger.java             字幕文件生成
+     作用：把每条定位写成 SRT 时间轴片段；单行含车速/经纬度/各星座卫星数/海拔
+     特性：文件名与 MP4 同前缀 → 播放器自动加载；播放器可开关，不改视频
+     add() 为 synchronized，碰撞线程可安全插入标记行
+
+[08] Storage.java               文件与容量管理
+     作用：生成 VID_时间戳.mp4 / .gps.csv / .srt；普通录像按容量上限循环删最旧
+     新增：eventRoot() = Dashcam/Events（独立目录，不参与循环覆盖）
+           saveCrashEvent() 复制当前段+前一段及字幕/轨迹，写「事件报告.txt」
+           enforceEventLimit() 超过 20 个事件删最旧；eventsText() 统计
+
+[09] ExportUtil.java            导出到公共目录
+     作用：MP4+SRT+CSV+TXT 复制到「下载/Dashcam」，
+           碰撞事件另放「下载/Dashcam/Events/EVT_xxx」，避免同名覆盖
+     适配：Android 10+ 用 MediaStore；9 及以下写公共目录
+     v1.4：exportNew() 只导出新文件，成功同目录建 .exported 标记防重复；
+           exportAll() 为手动全量导出，不依赖标记
+
+[10] CrashDetector.java         碰撞（冲击）检测  ★ v1.2 新增 / v1.6 分档
+     作用：加速度传感器 TYPE_ACCELEROMETER，50Hz 采样（SENSOR_DELAY_GAME）
+     判据：合加速度 sqrt(x²+y²+z²) 的瞬时变化量超阈值；静止约 9.81 m/s²
+     ★ v1.6 按交通方式分档（阈值 高/中/低 m/s² + 冷却秒）：
+          汽车   8/12/18  冷却3秒（路面平稳，最敏感）
+          电动车 12/18/26 冷却4秒（颠簸大）
+          自行车 14/20/30 冷却5秒（颠簸最大）
+          步行   10/15/22 冷却4秒（晃动中等，跌倒冲击明显）
+     注意：交通方式只改碰撞参数，不影响录像/画质/方向等任何参数
+     出去：onCrash(peakG, whenMs) → DashcamService.handleCrash
+     独立性：不碰录像主链路；传感器回调走独立线程 dashcam-sensor
+     describe() 输出当前档位描述，供自检和事件报告使用
+
+[11] StabUtil.java               防抖能力探测与应用  ★ v1.3 新增
+     作用：CameraCharacteristics 静态能力探测（不打开相机）+ 写入 CaptureRequest
+     判据：LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION 含 ON → OIS；
+           CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES 含 ON → EIS
+     优先：OIS 光学防抖（不裁画面）> EIS 电子防抖（裁边缘约 5-10%）
+     ★ v1.6：OIS/EIS 由两个独立开关控制；EIS 默认关 —— 实机证据：
+           华为试录 MP4 只有 mp4a 音频轨、无 avc1 视频轨，触发原因为 EIS 开启后
+           部分机型相机无帧输出。兼容模式下 OIS/EIS 强制全关。
+     出去：状态文本 → 通知「● 录像中 · OIS+EIS 防抖」→ 界面红色闪烁横幅
+     注意：可用的键名是 CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES，
+           不是 CONTROL_VIDEO_STABILIZATION_MODE_AVAILABLE（本机 SDK 用 javap 实测确认）
+
+[12b] FocusUtil.java             无穷远对焦锁定  ★ v1.6.3 新增
+     问题：CONTINUOUS_VIDEO 会被挡风玻璃反光/仪表台近物拉焦，远处路况发虚
+     无穷远写法：AF_MODE_OFF + LENS_FOCUS_DISTANCE=0（屈光度 0 = 无穷远）
+     能力探测：CONTROL_AF_AVAILABLE_MODES 含 OFF + MINIMUM_FOCUS_DISTANCE>0
+               + CALIBRATION=CALIBRATED → 锁无穷远；固定焦距/EDOF → 不动（本就全景深）；
+               探测失败 → 回退 CONTINUOUS_VIDEO（旧行为）。全程 try-catch 防机型异常中断录像
+     开关：Config.focusInfinity（默认开，界面可关回退）；自检显示对焦能力与实际档位
+     注意：设 AF_MODE 与 LENS_FOCUS_DISTANCE 有顺序（先 OFF 后距离），勿调换
+
+[12] VideoProbe.java             视频轨 + 尺寸自检  ★ v1.6 新增 / v1.6.1 扩展
+     作用：读 MP4 头 256KB + 尾 1MB：
+           ① 搜 avc1/hvc1/hev1/vp09 编码标记（防"只有音频"）
+           ② 读 tkhd box 的 width/height（16.16 定点，version0 偏移 +76 / version1 +88），
+              检测 720x720 正方形、非标准宽高比（条纹根因）
+     时机：每段录像封口后（releaseCamera）自动检查；界面「录像画面自检」手动检查
+     降级：发现无视频轨或畸形尺寸 → cfg.forceCompatMode() 永久强制兼容模式，
+           下一段自动以标准 720P/不锁帧率/无防抖重录，避免整趟白录
+     状态：DashcamService.healthText → 界面状态栏 + 自检对话框可见
+
+
+二、主流程（时间线）
+------------------------------------------------
+开机 / 插电 / 手动点启动
+   │
+   ├─ BootReceiver 或 ChargeJobService 或 MainActivity
+   │
+   ▼
+DashcamService.onCreate
+   ├─ 建通知频道 → 前台通知（防系统杀）
+   ├─ 建碰撞告警频道（HIGH + 震动）
+   └─ 取 CPU 唤醒锁 + 屏幕常亮锁
+   │
+   ▼
+onStartCommand(START)
+   ├─ startCrashDetector()（若已开启）
+   ▼
+startOneSegment（在相机后台线程执行）
+   ├─ 上一段转存为 previousVideo（供碰撞连带封存）
+   ├─ Storage.nextVideo() 生成文件名 + enforceLimit() 超容量删旧
+   ├─ 选后置摄像头 + 合适分辨率
+   ├─ StabUtil.apply() 写入 OIS/EIS 防抖（设备支持且已开启时生效）
+   ├─ MediaRecorder 配置（H.264/AAC, 8M/4M 码率）
+   ├─ recorder.prepare() → 取 Surface
+   ├─ camera.open → createCaptureSession → setRepeatingRequest
+   ├─ recorder.start()  ← 此处记为视频 0 时刻
+   ├─ GpsLogger.start() → 同时开 CSV + SRT
+   └─ scheduleSegment() 定时 N 分钟后切下一段
+   │
+   ├───────── 并行分支：碰撞检测 ─────────┐
+   │                                        │
+   │  CrashDetector.onSensorChanged         │
+   │    └─ 合加速度突变 ≥ 阈值 且过了冷却   │
+   │       → onCrash(peakG, when)            │
+   │       ▼                                 │
+   │  handleCrash（主线程）                  │
+   │    ├─ GpsLogger.snapshot() 取最后定位   │
+   │    ├─ HIGH 通知 + 震动「碰撞事件已封存」│
+   │    ├─ 清除原分段计时（避免刚封存就切段）│
+   │    └─ 相机线程：                        │
+   │         ├─ gps.markCrash() → 字幕插入「⚠ 碰撞冲击 X.Xg」│
+   │         ├─ releaseCamera() → recorder.stop()，MP4 完成封装 ★关键│
+   │         ├─ Storage.saveCrashEvent()     │
+   │         │    ├─ Events/EVT_时间戳/ 建目录│
+   │         │    ├─ 复制 当前段 + 前一段 的 MP4/SRT/CSV│
+   │         │    ├─ 写「事件报告.txt」      │
+   │         │    │   （G值/时刻/定位/车速/卫星数/灵敏度）│
+   │         │    └─ 超过 20 个事件删最旧    │
+   │         ├─ startOneSegment() 立即恢复录像│
+   │         └─ 回主线程 scheduleSegment()   │
+   │                                        │
+   └────────────────────────────────────────┘
+   │
+   ▼（每 2 秒左右，来一次定位）
+GpsLogger.write
+   ├─ 算相对时间 = 定位的 elapsedRealtime − 录像起点
+   ├─ CSV 追加一行原始数值
+   └─ SrtLogger.add() 追加一条字幕（结束时间=下一条开始时间）
+   │
+   ▼（定时到 / 点停止）
+stopOneSegment → releaseCamera
+   ├─ recorder.stop/reset/release
+   ├─ session.close / camera.close
+   ├─ GpsLogger.stop → CSV flush + SRT 收尾行
+   ├─ 独立导出线程 → ExportUtil.exportNew()（仅新文件，不阻塞相机）
+   └─ 600ms 后 startOneSegment（若仍在运行）→ 循环
+   │
+   ▼
+点导出 → ExportUtil → 下载/Dashcam（MP4 + SRT + CSV）
+                   └→ 下载/Dashcam/Events/EVT_xxx（封存事件 + 报告）
+
+
+三、维护与增删指引（照着改，不用重学）
+------------------------------------------------
+◆ 改一个参数默认值
+  只改 Config.java 里对应 getXxx() 的第二个参数。例：分段 3→5 分钟，
+  把 sp.getInt(K_SEGMENT_MIN, 3) 改成 5。
+
+◆ 加一个开关（例：夜间降低码率）
+  ① Config.java 加 K_XXX 常量 + getter/setter
+  ② MainActivity.java 加一个 CheckBox + saveConfig 里写一行
+  ③ DashcamService.java 在需要处读 cfg.xxx()
+  三处，互不越界。
+
+◆ 调碰撞灵敏度（最常改）
+  只改 CrashDetector.java 顶部的 THRESHOLD = {8.0f, 12.0f, 18.0f}。
+  数值越小越容易触发（急刹、减速带也可能触发）；越大越只认明显撞击。
+  冷却时间改 COOLDOWN_MS（默认 3000 毫秒）。
+
+◆ 改碰撞封存策略
+  保留前一段开关：界面 CheckBox「碰撞时连带封存前一段」。
+  事件保留个数：Storage.java 的 MAX_EVENTS（默认 20）。
+  事件报告内容：DashcamService.handleCrash() 里的 StringBuilder rep。
+  字幕碰撞标记文字：GpsLogger.markCrash() 里的字符串。
+
+◆ 调防抖
+  开/关：界面 CheckBox「防抖稳定」，存 Config 的 stabilization。
+  看设备支持与实际档位：点「权限状态自检」，看「防抖能力 / 防抖开关」。
+  强制只用 OIS 或只用 EIS：改 StabUtil.apply() 里对应的 if 分支。
+  注意静态键名是 CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES（本机 SDK 实测）。
+
+◆ 改录像状态醒目效果
+  界面横幅颜色/闪烁：MainActivity.refresh() 里的 0xFFC62828 与 AlphaAnimation
+  的 0.55f / 700ms；状态栏图标颜色：DashcamService.startAsForeground() 的 setColor。
+
+◆ 调自动导出
+  开关：界面 CheckBox「录完自动导出到 下载/Dashcam」，存 Config.autoExport。
+  目标目录：ExportUtil.PUBLIC_DIR（默认 Dashcam）。
+  防重复：ExportUtil.exportDir() 里的 .exported 同前缀标记；删标记会重新导出。
+  手动全量导出：界面按钮调 exportAll()，不依赖标记，随时可用。
+
+◆ 改字幕显示内容（例：只留车速和坐标）
+  只改 SrtLogger.buildText() 的 String.format 那一行。
+  要加新字段（如 G 值），在 GpsLogger.write() 里把值传进去。
+
+◆ 改录像分辨率档位
+  只改 DashcamService.pickSize() 的 wantW/wantH 和
+  startOneSegment() 里的 setVideoEncodingBitRate。
+  v1.6.1 起编码宽高恒为宽>高（标准 16:9/4:3 白名单），兼容模式强制 720P；
+  方向只写旋转元数据，不交换宽高（否则华为会出竖条纹）。改方向勿动 pickSize。
+
+◆ 改碰撞阈值（各交通方式）
+  只改 CrashDetector.java 顶部的 THRESHOLD[m][s] 二维数组与 COOLDOWN[m] 数组。
+  行顺序：汽车 / 电动车 / 自行车 / 步行；列顺序：高 / 中 / 低。
+  调完要能自检确认：界面「权限状态自检」会显示当前档位实际阈值。
+
+◆ 去掉某个功能（例：不要碰撞检测）
+  ① 界面取消勾选「碰撞检测 · 紧急提前封存」即可，不必删代码；
+  ② 彻底移除则删：Manifest 的 VIBRATE 权限与 accelerometer uses-feature、
+     CrashDetector.java、DashcamService 里 5d 碰撞响应块。
+
+◆ 编译 APK
+  双击同目录 build-apk.bat（本机 portable 工具链已就位，自动复制成
+  「离线行车记录仪.apk」）；或 Android Studio 打开本文件夹 → Build APK。
+
+
+四、关键约束（别踩坑）
+------------------------------------------------
+1. 所有文件都在应用私有目录，卸载 APP 会删除 → 重要录像先导出。
+2. SRT 与 MP4 必须同前缀同目录，播放器才会自动加载。
+3. 碰撞时若当前段刚开始不到 1 秒，主要靠「前一段」保留撞击前画面，
+   建议保持该开关打开，并把分段时长设为 1～3 分钟。
+4. 事件目录不受循环覆盖清理，但也不计入容量上限统计；20 个事件后自动删最旧，
+   重要事件请及时导出。
+5. 碰撞检测依赖加速度传感器，部分廉价车机化手机可能没有；
+   在「权限状态自检」里可看是否可用。急刹/过减速带也可能触发，属正常。
+6. 首次安装必须手动打开一次授权，否则开机/插电自启不生效。
+7. 国产 ROM 需手动加"自启动"白名单、关电池优化。
+8. 熄火断电后手机关机则不录像；要长时间监控需持续供电。
+9. 本机已下载 portable 工具链（buildtools 目录），工程本身不含工具链。
+10. 防抖依赖硬件：OIS 需镜头支持，EIS 需系统声明可用；自检显示「本机不支持防抖」
+    时开关无效。EIS 会裁掉画面边缘约 5-10%，视角略窄属正常。
+11. 红色闪烁横幅只在本 APP 界面可见；锁屏后看状态栏通知（图标红色、文字带 ●）。
+12. v1.3、v1.4 均编译一次通过；此前 v1.2 的错误是 SensorManager 方法名，
+    v1.1 的两个错误见维护记录。防抖键名已用 javap 对 android.jar 实测。
+13. CSV 第一列在 v1.4 及以前叫 utc_time 且带 Z 后缀，但值实际是本地时间；
+    v1.5 起改为 local_time 不带 Z。旧 CSV 按本地时间解读即可，不影响坐标。
+14. 私有目录：/Android/data/com.wj.dashcam/files/Movies/Dashcam/；
+    导出目录：/sdcard/Download/Dashcam/（碰撞事件在 Events 子目录）。
+    升级到 v1.4 后首次运行会把旧的无标记文件全部导出一次，属正常行为。
+15. ★ 华为/荣耀"只有音频"实机证据（2026-11-28）：Dashcam.zip 中两段 MP4
+    仅 50/77KB，含 vide 空轨 + soun(mp4a)，无 avc1 → 相机帧未进 MediaRecorder。
+    修复：EIS 默认关 + 兼容模式（720P/不锁帧率/无防抖）+ 每段视频轨自检自动降级。
+    若仍无画面：界面选「强制兼容」并重启 APP，再录一段验证。
+16. ★ 生活环境测试只证明功能链路，不能证明车上灵敏度合适。
+    首次上车建议先用「汽车·低档」；误触发多则换更高交通方式档位或调 THRESHOLD。
+17. ★ 华为"竖条纹"实机证据（2026-11-28）：Dashcam(1).zip 两段 MP4 各 146/133MB，
+    ffprobe 显示 720x720、29.75fps、码率异常 52Mbps；抽帧为完整彩色竖条纹。
+    根因：v1.6 的 pickSize 从 getOutputSizes(MediaRecorder.class) 选到 720x720 方形，
+    华为相机 stride 与 H.264 编码器不符。v1.6.1 改尺寸白名单 + 竖屏不换宽高（靠旋转元数据）。
+    若仍异常：反馈「录像画面自检」显示的实际分辨率。
+18. ★ v1.6.1 华为真机验证通过（2026-11-28 15:52）：用户回传 Dashcam.zip 中两段新录像
+    （154659/154723）均为 h264/avc1、1280x720、约 29.7fps，抽帧画面正常，无竖条纹。
+    字幕与卫星定位正常（北斗 7 / GPS 13 星）。竖条纹问题确认解决。
+    ⚠ 待观察：华为兼容模式实际码率 33-39 Mbps（代码设 4 Mbps，平台忽略该设置），
+    约 17.6 GB/小时；若车上长时间录像发现容量耗尽过快，再考虑降分辨率或锁帧率，
+    每次只改一项并抽帧复验，不要同时动多项。
+19. ★ v1.6.2 自适应方向（2026-11-28 16:06）：按用户要求取消横屏/竖屏选项，改自适应。
+    Config 删 orientation 项；DashcamService.orientationHint(ch) 每段开始读 getRotation：
+    竖持(ROTATION_0/180)→传感器方向 90/270（回放竖屏）；横持(90/270)→沿用原横屏逻辑。
+    setVideoSize 始终宽>高不变，保住华为竖条纹修复。BUILD SUCCESSFUL，APK 71KB 签名 OK。
+    注意：换持握方向在新的一段才生效（最长一个分段时长）；竖屏真机效果待用户回传验证。
+20. ★ v1.6.3 无穷远对焦（2026-11-28 16:16）：用户提出近物拉焦问题。原代码写死
+    CONTROL_AF_MODE_CONTINUOUS_VIDEO。新增 FocusUtil：探测 AF_AVAILABLE_MODES / MINIMUM_FOCUS_DISTANCE
+    / CALIBRATION，支持手动对焦则 AF_MODE_OFF + LENS_FOCUS_DISTANCE=0（无穷远）；固定焦距/EDOF
+    不动；失败回退连续对焦，全程 try-catch。Config.focusInfinity 默认开，界面可关回退。
+    编译一次暴露重载歧义 probe(null)→强转消歧，二次 BUILD SUCCESSFUL；APK 72KB 签名 OK。
+    真机效果待测：装上后点「权限状态自检」看对焦能力，录一段看远处是否清晰。
+21. ★ v1.6.4 MediaRecorder 顺序修复（2026-11-28 16:30）：用户观察华为同分辨率压缩率明显低于小米。
+    根因：旧代码 setVideoEncoder 排在 setVideoEncodingBitRate / setVideoSize 之后。
+    小米容错接受，华为在 setVideoEncoder 时把之前码率重置为默认 → 实测 33-39 Mbps
+    （代码设 4-8 Mbps）。改为官方顺序：audioSource→videoSource→outputFormat→
+    videoEncoder→size→framerate→bitrate→audioEncoder→outputFile→prepare。
+    BUILD SUCCESSFUL，APK 72KB 签名 OK。★ 待用户真机验证：录一段看实际码率是否降到设定值；
+    若仍高，则非顺序问题，需另查（华为可能强制硬件码率模式，届时考虑改 setParameters 或降分辨率）。
+22. ★ v1.6.5 华为码率根治（2026-11-28 16:45）：用户回传 Dashcam20.zip 真机验证。
+    【实测结论】VID_20261128_163521.mp4：1280x720 / avc1 / 16.37秒 / 70.36 MB
+    → 36.08 Mbps，码率设定值 4-8 Mbps 完全没生效。v1.6.4 的顺序已是官方标准，
+    说明厂商 ROM 在 VideoSource.SURFACE 路径上忽略了 MediaRecorder 的码率参数。
+    【根因】MediaRecorder 是高层封装，华为/荣耀在 Codec 策略层覆盖码率（恒定质量模式）。
+    【修复】新增 Mp4Encoder.java：MediaCodec(COLOR_FormatSurface, CBR, KEY_BIT_RATE)
+            + MediaMuxer 直接写 MP4，码率在编码器配置层强制，厂商无法覆盖。
+            - 视频 H.264 CBR，不支持 CBR 的机型自动退 VBR+KEY_BIT_RATE
+            - 音频 AAC 独立编码，麦克风失败时降级为纯视频，不拖垮录像
+            - 时间戳统一 baseUs 归零，tkhd 旋转沿用 orientationHint
+            - DashcamService 改为「先关相机帧源 → 再 encoder.stop() 封口」，保住 moov
+            - 极少数无 H.264 编码器的机型自动回退 MediaRecorder 原路径
+    【验证】需要用户真机录一段回传：目标 720p ≤ 4 Mbps、1080p ≤ 8 Mbps。
+    本机 ffmpeg 已不在桌面 TOOLS 目录，分析改用 probe_mp4.py 直接解析 MP4 box。
+23. ★ v1.7 卫星授时（2026-11-28 17:55）：用户诉求——手机无网无卡、关机时钟丢失时，
+    字幕时间不能跟着错；只改字幕/轨迹文件，不动刚验证的录像编码。
+    【重要边界】普通 APP 无权修改系统时间（需系统签名/root）。本版不改系统时钟，
+    只把卫星时间写进字幕和 CSV，达到"给录像赋真实初始时间"的同等效果。
+    【原理】GPS/北斗接收机从星历解算 UTC，经 NMEA 语句输出，完全不依赖手机时钟。
+    【实现】新增 SatTime.java：addNmeaListener 收 $ZDA(年月日时分秒最优)/$RMC(带有效标志)/
+            $GGA(仅时分秒，沿用最近日期)，UTC+8 转北京时间；10 分钟过期保护；
+            Location.getTime() 仅 GPS provider 兜底且过滤 <2001 年的错乱值。
+            GpsLogger：CSV 表头改为 beijing_time,time_source,system_time,... 三时间列；
+            SrtLogger.buildText 加重载，字幕首行显示「北京时 yyyy-MM-dd HH:mm:ss (来源)」；
+            字幕时间轴仍是相对录像起点，视频同步不受影响。
+            DashcamService onCreate 启动监听、onDestroy 停止；MainActivity 自检显示卫星时间状态。
+    【验证】真机无卡开机，启动录像等定位后，看自检「卫星时间」行；抽字幕首行应显示
+            真实北京时间且来源 ZDA/RMC/GGA，system_time 列仍显示手机错时钟供对照。
+24. ★ v1.7.1 程序 LOGO（2026-11-28 18:13）：用户提供 WJ 橙青标识（1536x1536 JPG，白底）。
+    【抠图】原图背景近白且有 JPEG 噪声（RGB≈250/248/250，S≈0.01），前景橙/青色 S>0.7。
+            用 HSV 饱和度阈值 alpha 渐变（S 0.06→0.30）去底，保留抗锯齿边缘；
+            棋盘格验证四角 alpha=0、无白边残留。产物 LOGO-透明背景.png（1024x1024）。
+    【图标】生成 mipmap-mdpi~xxxhdpi 五档 ic_launcher / ic_launcher_round（透明底），
+            ic_launcher_foreground（LOGO 缩到 66dp 安全区，Android 8+ 自适应图标规范），
+            mipmap-anydpi-v26 自适应定义 + values/ic_launcher_colors.xml 白底；
+            AndroidManifest application 加 android:icon / android:roundIcon。
+    【验证】BUILD SUCCESSFUL，aapt 确认 15 项 mipmap 资源入包，APK 257KB 签名 OK。
+25. ★ v1.7.2 MP4 0 字节死锁修复（2026-11-28 18:25）：用户回传 Dashcam111.zip。
+    【现象】两段 MP4 均 0 字节，但 SRT 有 14 条字幕、CSV 有 14 行轨迹、卫星授时正常。
+    【根因】Mp4Encoder 死锁：drainVideo() 开头 muxerReady.await()，而 muxerReady 只在
+            maybeStartMuxer() 中 countDown，后者要求 videoTrack>=0，videoTrack 又只能由
+            drainVideo 处理 INFO_OUTPUT_FORMAT_CHANGED 时设置 —— 三者循环等待。
+            相机帧照常交给 Surface，但编码结果无人取出，封装器从未 start → 文件 0 字节。
+            字幕/CSV 走独立路径，故不受影响，这也成了定位根因的关键线索。
+    【修复】① 删除 muxerReady（CountDownLatch）及两处 await；
+            ② video/audio 轨 format 就绪即在 lock 内 addTrack，两轨齐或音频已降级就 start；
+            ③ withAudio 改 volatile，音频彻底失败时置 false 并降级纯视频，避免死等音轨；
+            ④ EOS 只发一次（endSignaled 标志），防重复调用异常中断 drain 线程。
+    【验证】BUILD SUCCESSFUL，APK 257KB。真机需重新录一段确认 MP4 非 0 且码率达标。
+
+26. ★ v1.7.3 真机结果 + 音频轨空样本修复（2026-11-28 18:33）：用户回传 Dashcam000.zip。
+    【真机验证结果】v1.7.2 死锁修复成功：
+        - VID_20261128_183004.mp4：1920x1080 avc1，28.52s，844 帧，26.09MB，
+          码率 7.67 Mbps（设定 8 Mbps，达标；对比旧华为 36 Mbps 降 79%）。
+        - VID_20261128_183042.mp4：1920x1080 avc1，10.73s，314 帧，9.98MB，
+          码率 7.80 Mbps，同样达标。
+        - moov 原子完整、ftyp+mdat+moov 结构正常，文件不再 0 字节。
+        - 0 字节的两段（181654/181758）时间戳更早，是修复前旧文件，非新产物。
+        - 字幕/CSV 正常；CSV 已见 time_source=GGA（卫星授时生效）。
+    【新发现问题】两段 MP4 的 soun 轨样本数=0（音频轨建立但无数据）。
+    【根因】Mp4Encoder.captureAudio() 把 AAC 的 dequeueOutputBuffer drain 全放在
+            while(running) 结束之后。录制中编码器输出缓冲被填满 → 输入缓冲
+            dequeueInputBuffer 长期 <0 → PCM 送不进去 → 停止后才 drain 时已无数据。
+    【修复】改为边录边 drain：每轮先取输出写 muxer，腾空输入缓冲后再喂 PCM；
+            停止时 EOS 只送一次，尾部音频包排净；FORMAT_CHANGED 时确保 muxer 启动。
+    【验证】BUILD SUCCESSFUL。真机需再录一段确认音轨样本数 >0（有环境噪声即可）。
+
+27. ★ v1.7.4 音轨空壳根治（2026-11-28 18:49）：用户回传 Dashcam2261.zip。
+    【真机结果】v1.7.3 的 drain 修复未解决空音轨：两段（183909/183939）仍
+        1920x1080 avc1、码率 7.76/7.95 Mbps（视频持续达标），但 soun 轨仍无数据。
+        深挖 box：soun 轨连 stsd 都没有（视频轨 avc1 正常）。
+    【根因】Mp4Encoder.setupAudio() 在 audioCodec.configure() 后、start() 前就调用
+            getOutputFormat() 去 muxer.addTrack()。此时编码器尚未产出 CSD
+            （esds/AudioSpecificConfig），MediaMuxer 建出没有 stsd 的空壳音轨，
+            之后所有 AAC 样本写进去都无法被识别。v1.7.3 的 drain 时机修复治标不治本。
+    【修复】① setupAudio() 移除 addTrack，只做 configure + AudioRecord 构造；
+            ② 在 captureAudio() 收到 INFO_OUTPUT_FORMAT_CHANGED 时，用此刻真实的
+               getOutputFormat()（含 esds）addTrack，再 maybeStartMuxer；
+            ③ 新增 degradeToVideoOnly()：麦克风初始化/读取失败一律降级纯视频并
+               放开 muxer 等音轨条件，防止视频轨被空音轨拖成 0 字节（防死锁重演）。
+    【自检增强】VideoProbe 加 hasAudio：判定 mp4a + esds 同时存在才算音轨正常，
+        自检文本追加「音轨正常 / 音轨空（无声音）」，真机自检即可判断，无需回传文件。
+        已用旧文件验证判据：空音轨文件 mp4a=0/esds=0 → 正确判为无声音。
+    【验证】BUILD SUCCESSFUL，APK 257KB。真机录一段后点「录像画面自检」，
+        应显示「音轨正常」；若无声音请检查录音权限。
+
+28. ★ v1.7.4 真机全项验证通过（2026-11-28 18:57）：用户回传 Dashcamc.zip。
+    【结论】所有关键指标达标，记录仪核心功能全部正常，无需再改代码。
+    【数据】VID_20261128_185302.mp4：1920x1080 avc1，30.02s/897 帧，28.66MB，
+            视频码率 7.98 Mbps；音轨 mp4a + esds，1293 帧/0.23MB，音频码率 63.9 kbps
+            （设定 64 kbps）→ 音轨空壳问题彻底解决。
+            VID_20261128_185351.mp4：1920x1080，22.13s/660 帧，视频 7.90 Mbps；
+            音轨 mp4a+esds，953 帧，64.0 kbps。两段 mp4a/esds/avc1 计数均=1。
+    【画面】ShareX ffmpeg 抽帧（第 5 秒）确认：竖屏自适应生效（手机竖放→回放竖屏），
+            木地板场景清晰，无彩色竖条纹、无拉伸变形。
+    【轨迹】SRT 字幕正常；CSV 卫星授时生效：time_source=GGA，
+            北斗 9 星 / GPS 13 星 / GLONASS 1 / Galileo 5，坐标车速连续。
+    【状态】v1.6.1 竖条纹修复、v1.6.4/1.6.5 码率、v1.7.2 0 字节死锁、
+            v1.7.4 音轨空壳、v1.7 卫星授时——全部真机验证通过。
+
+29. ★ v1.8 四项功能改动（2026-11-29）：用户要求基本跑通后做界面/格式调整。
+    【改动1 视频后缀 .dat】Storage.nextVideo() 生成 VID_时间.dat；内部封装仍是标准 MP4，
+        Mp4Encoder/MediaRecorder 输出不变。配套改：ExportUtil 识别 .dat 且 MIME 映射 video/mp4；
+        MainActivity 画面自检同时认 .dat/.mp4；VideoProbe 按内容识别 avc1，不需改。
+        说明：导出的 .dat 仍是 MP4，普通播放器可直接打开；个别播放器不认时改回 .mp4 即可。
+    【改动2 导出默认关+专用按钮】Config.autoExport 默认 true→false；主界面保留一个显式
+        「导出到下载/Dashcam（手动点才导出）」按钮；设置里的自动导出勾选框保留但默认关。
+    【改动3 设置点击进入】所有预设控件移入独立 LinearLayout（settingsPanel），默认 GONE；
+        主界面加「设置（点击展开预设参数）」按钮，点击切换展开/收起，按钮文字同步变「收起设置」。
+    【改动4 字幕双格式】新增 Config.subtitleMode（0简单srt 1详细wj 2两者，默认两者）
+        + simpleSrt()/detailWj() 两个判定；新文件 WjLogger.java 写 .wj 纯文本（竖线分隔，
+        17 字段：序号/相对时间/北京时/授时源/系统时间/车速/纬度/经度/海拔/方位/GPS/北斗/
+        GLONASS/Galileo/定位源/精度/定位时间），碰撞事件以 # 行标记；SrtLogger 加
+        buildSimpleText()（正文仅「车速 XXX km/h」，时间用 SRT 时间轴）；GpsLogger 按模式
+        分别写 srt/wj，碰撞标记同步写两种；DashcamService 按 subtitleMode 决定生成哪些文件，
+        碰撞封存带上 .wj；Storage 加 wjFileFor()；ExportUtil 放行 .wj（MIME text/plain）。
+    【验证】BUILD SUCCESSFUL（10s），APK 257KB。
+
+30. ★ v1.8.1 修复：v1.8 首次真机回传（Dashcam1.zip，2026-11-29 08:06 两段）取证。
+    【现象】两段视频本身完好：1280x720 / 30fps / 7.85 Mbps / 音轨 mp4a 64kbps，画面与码率
+            全部正常。但发现两处与需求不符：
+    (A) 简单 SRT 未生效：字幕模式选「两者」时，SRT 正文仍是复杂格式（北京时+经纬度+卫星数+海拔），
+        而需求要求简单格式仅「时间+车速」。
+        【根因】DashcamService 构造 GpsLogger 时第 435 行传的是 !cfg.detailWj()，
+        mode=2(两者) 时 detailWj()=true → 传 false → 走了复杂分支。
+        【修复】改为传 cfg.simpleSrt()：mode 0/2 时为 true，SRT 走 buildSimpleText() 仅输出车速。
+    (B) 导出后缀被系统追加：导出到「下载/Dashcam」后，.dat 变成 .dat.mp4、.wj 变成 .wj.txt。
+        【根因】MediaStore 按 MIME 自动补后缀：.dat 配 video/mp4 → 补 .mp4；.wj 配 text/plain → 补 .txt。
+        【修复】ExportUtil.mime() 对 .dat/.wj 返回 application/octet-stream，阻止系统补后缀，
+        保持用户要求的纯后缀。代价：下载目录点 .dat 不会自动用播放器打开，需手动选播放器或改回 .mp4。
+    【权衡说明】用户核心需求 1 是「视频后缀改为 dat」，故保后缀优先；若更看重点击即播，
+            可后续加一个「导出为可播放mp4」选项，当前不做以免偏离需求。
+    【验证】BUILD SUCCESSFUL（8s）。待真机重测：录一段看 SRT 是否仅「车速 XXX km/h」一行，
+            导出后文件名是否保持纯 .dat / .wj。
+
+31. ★ v1.8.2 新增：免责声明与界面整理（2026-11-29）。
+    【边界说明】APK 安装由 Android 系统安装器控制，第三方无法在「安装前」插入弹窗；
+            标准做法是在首次打开 APP 时强制弹声明，同意后才进入使用（本版采用此方案）。
+    (A) 免责声明 + 编制环境说明：
+        · Config 新增 K_DISCLAIMER_VER（条款版本号，改条款时 +1 可强制所有用户重签）。
+        · 首次启动（未同意）弹不可取消的 AlertDialog：正文含 6 条免责声明 + 7 项编制环境
+          （JDK17/SDK34/Gradle8.7、Camera2+MediaCodec、无 INTERNET 权限、包名版本等）。
+        · 必须勾选「完全同意」才启用「完全同意·进入」按钮；点「不同意·退出」则 finish() 退出。
+        · 同意后才申请相机/录音/定位权限，避免权限框覆盖声明。
+        · 设置面板加「查看免责声明与编制环境说明」按钮，可随时重看（可关闭，不影响使用）。
+    (B) 说明折叠：主界面 12 条说明移入 tipsPanel（默认 GONE），加「使用说明（点击展开）」按钮
+        切换展开/收起；主界面更清爽。
+    【验证】BUILD SUCCESSFUL（8s），APK 311839 bytes 签名 OK。
+    ★ 待真机验证：首次安装打开是否先弹声明、未勾选能否点进入、勾选后是否正常进入并弹权限；
+            主界面说明是否默认收起、点按钮能否展开。
+
+32. ★ v1.8.2 未导出状态真机验证通过（Dashcam.zip，2026-11-29 08:29 两段）。
+    【来源】用户直接从应用私有目录拷贝（未点导出），可验证原始文件后缀与内容。
+    【结果】全部达标：
+    (A) 原始后缀纯净：VID_时间.dat / .srt / .gps.csv / .wj，无系统追加后缀，
+        且每段各带 4 个 .exported 标记（说明此前曾点过一次导出，属正常）。
+    (B) 视频：082910 1280x720 avc1 / 720 帧 / 24.36s / 7.78 Mbps；
+            082940 1280x720 avc1 / 445 帧 / 15.14s / 7.84 Mbps；音轨 mp4a 64 kbps 完整。
+    (C) 简单字幕：SRT 正文仅「车速 XXX km/h」一行，北京时间/经纬度/卫星数等已从 SRT 移除，
+        v1.8.1 修复生效；详细参数全部转到同目录 .wj（17 字段竖线分隔，含 RMC/GGA 授时源）。
+    (D) 画面：抽帧确认竖屏清晰、无彩色竖条纹、无拉伸变形。
+    【状态】v1.8.2 文件格式与字幕链路全部验证通过，本次无代码改动，仅追加验证记录。
+
+33. 2026-11-29 自行车真机路测（华为 Mate30 + 小米15，真实街道骑行）
+    数据：Dashcam-Huawei Mate 30/（4 段）、Dashcam-XiaoMI 15/（5 段），共 9 段录像 + 2 次碰撞封存。
+    (A) 视频：华为 1280x720 兼容档 7.05-7.77 Mbps；小米 1920x1080 7.89-8.00 Mbps；
+        音轨 AAC 63-64 kbps；9 段配套 .srt/.wj/.gps.csv 全齐，无缺失。
+    (B) 画面：抽帧 4 段，真实街道骑行、竖屏正确、无条纹/变形/严重模糊，通过。
+    (C) 轨迹：均速 10.3/11.6/13.2 km/h，峰值 15.4/14.9/18.0 km/h，移动占比 94-99%；
+        北斗均 15-19 星、GPS 7-15 星，GPS 定位占比 93-99%，连续无跳点。
+    (D) 卫星授时：RMC/GGA 生效，卫星-系统时钟偏差 -0.49 至 -1.63 秒，无网无卡场景可信。
+    (E) 碰撞：华为 3.49g（汽车低档 18m/s²）、小米 5.25g（自行车低档 30m/s²），
+        封存链完整（报告+当前段+前一段+配套数据）。
+    (F) 发现一残留：华为 Events/EVT_134331/ 下 31MB dat 无 moov、无事件报告，
+        判为复制中断的半成品，非稳定缺陷；主目录 9 段文件全部完整。可删除该残留。
+    (G) 使用提醒：自行车骑行应在设置中选「自行车」场景+低灵敏度。华为当时用「汽车」档，
+        阈值仅 1.8g，颠簸易误触发。
+    【状态】路测全项通过，无代码改动。详细报告见 自行车路测分析报告.md。
+
+34. 2026-11-29 v1.8.3 修复：华为路测非正常中断（用户补报：实际还有两段同样长的录像未生成）
+    取证：碰撞报告触发时刻 13:33:54，但事件目录 EVT_134327 创建于 13:43:27 —— 相差 9.5 分钟；
+         主目录 13:19:22 → 13:29:05 出现 10 分钟空档，正好丢失两段 3 分钟录像。
+    根因：DashcamService.acquireLocks() 中 cpuLock.acquire(10*60*1000L) 设了 10 分钟超时，
+         超时后 CPU 锁自动释放，华为/荣耀 ROM 随即冻结后台 HandlerThread ——
+         分段定时器与碰撞封存任务全部停摆，直到 APP 回到前台才补执行。
+    修复：
+    (A) WakeLock 改为常驻 acquire()（无超时），只在 stopAll()/onDestroy() 显式释放；
+        进程被杀时系统自动回收，不会永久占用。
+    (B) Storage.isCompleteVideo()：复制事件视频前检查尾部 1MB 是否含 moov 索引，
+        无 moov 的半成品跳过，防止再次出现 EVT_134331 那种 31MB 不可播放文件。
+    (C) 未引入 AlarmManager 兜底，避免新增广播/唤醒权限带来的兼容风险；
+        常驻 WakeLock + 前台服务 + 电池优化白名单三者组合已足够。
+    【验证】判据实测：完整文件尾部含 moov=True，31MB 半成品=False；BUILD SUCCESSFUL，
+        APK 312KB 签名 OK。待真机长时路测（>20 分钟）确认无空档。
+    【使用提醒】国产 ROM 必须在系统设置里把本应用加入电池优化白名单，否则厂商仍可能强制冻结。
+
+35. ★ v1.9 尾部 free box 内嵌改造（2026-11-30）：用户提出「车速/GPS 数据压入视频、
+    不显示、需要时取出」，并要求 Dashcam 目录只有 .dat 和 .srt 两类文件。
+    【方案】MP4 是 [4字节长度][4字节类型][payload] 的 box 串；在 moov 之后追加一个
+        标准 top-level free box（类型 ASCII "free"），播放器按规范直接跳过 → 视频照常播放，
+        数据对外不可见；追加在末尾不改变前面任何字节，mdat/stco 绝对偏移全部有效。
+    【数据格式】payload = MAGIC("WJDASH01",8) + VER(2) + FLAGS(2) + META_LEN(4)
+        + REC_CNT(4) + CRC32(4) + UTF-8 meta + N 条 UTF-8 记录（竖线分隔）。
+        CRC32 覆盖 meta + 每条记录 + 每条末尾 \n，提取时可校验完整性。
+        20 字段：seq|relMs|beijingTime|timeSource|systemTime|speedKmh|lat|lon|altM|
+        bearingDeg|gpsSats|beidouSats|glonassSats|galileoSats|provider|accuracyM|
+        fixTimeMs|vAccM|sAccMps|event（碰撞标记为 CRASH_X.Xg）。
+        meta 含设备型号/Android版本/分辨率/码率/旋转/录音/定位/场景/碰撞开关/字段表头。
+    【改动】新增 FreeBox.java（append/read/summary）；GpsLogger 重构为内存累积记录、
+        段末 stopAndEmbed() 在 encoder.stop() 之后追加，同时明文 .srt 固定为 SrtLogger
+        .buildSimpleText()（时间+车速）；删除 .gps.csv / .wj 生成（Storage 去掉两个
+        FileFor 方法，DashcamService 只传 video+srt 给碰撞封存）；ExportUtil 只导出
+        .dat/.srt/.txt(事件报告)；MainActivity 加「读取 .dat 内嵌数据」自检按钮、
+        去掉字幕格式下拉；VideoProbe/Storage.isCompleteVideo 尾部窗口 1MB→4MB
+        （moov 被 free box 后移，防误判）；versionCode 19 / versionName 1.9。
+    【配套工具】工作区根目录 extract_embedded.py：扫描 .dat，导出同名
+        _内嵌数据.csv（utf-8-sig，Excel 直接打开）与 _内嵌数据.txt，纯本地无依赖。
+    【验证】BUILD SUCCESSFUL（9s）；用真实 23.8MB 录像模拟追加 739 字节 free box 后
+        顶层 box 由 ftyp/free/mdat/moov 变为 ftyp/free/mdat/moov/free，原 box 长度不变，
+        moov/avc1/mp4a 计数均为 1；提取工具回读 3 条记录、CRC 通过、20 字段完整。
+        APK 267508 字节，apksigner verify 通过（Android Debug 签名）。
+    【待真机验证】装新版录一段：主界面点「读取 .dat 内嵌数据」应显示记录数+CRC 通过；
+        电脑跑 extract_embedded.py 应导出 CSV；导出的 .dat 用播放器打开应正常播放。
+
+===============================================================================
+附录 36 · v2.0（2026-11-30）· 华为熄屏断录自愈 + 导出标记去文件化
+===============================================================================
+    【起因】11-30 自行车路测：华为 Mate30 3 段中第 3 段仅 5.22s 且上段后空档 285s；
+        小米 15 六段全部 5 分钟无缝。0 长度 .exported 文件污染录像目录。
+    【精确测定】analyze_dashcam.py：华为 1280x720 / 7.83Mbps，小米 1920x1080 / 8.06Mbps，
+        均为 H.264+AAC，9 段 moov 完整、free box 内嵌数据 CRC 全部通过。
+        华为第 3 段 moov 完整 => 程序主动封口，非强杀。
+    【根因】华为熄屏释放后台相机：onDisconnected/onError 只把 camera 置空，
+        不封口编码器、不重开相机、不重建分段定时器 => 整趟停录。
+    【修复 1 · 断连自愈】DashcamService.recoverCamera()：
+        onDisconnected/onError 触发 → 后台线程 releaseCamera() 封口当前段（保 moov）
+        → 延时 1.5s → startOneSegment() 重开新段 + 通过 onConfigured 重建定时链。
+        stopAll()/onDestroy() 设 stopping=true 时不会误恢复。
+    【修复 2 · 系统闹钟看门狗】ACTION_WATCHDOG + AlarmManager.setAndAllowWhileIdle，
+        每 60s 投递一次；检测"running=true 但 camera=null"即调用 recoverCamera()。
+        setAndAllowWhileIdle 可穿透 Doze；进程被华为冻结解冻后闹钟仍会送达。
+        startOneSegment 时 scheduleWatchdog()，stopAll/onDestroy 时 cancelWatchdog()。
+    【修复 3 · 导出标记】ExportUtil 不再创建 <文件>.exported 空文件，改用
+        SharedPreferences "dashcam_exported"，键 = 子目录|文件名|大小|修改时间；
+        导出时顺手删除历史遗留的 .exported 0 字节文件。
+    【版本】versionCode 20 / versionName 2.0；APK 268956 字节，apksigner verify 通过。
+    【验证】BUILD SUCCESSFUL；9 段真实录像内嵌数据 CRC 全部通过。
+    【待真机验证】华为 v2.0 熄屏 10 分钟复测：预期解冻后 60s 内续录，不再整段丢失。
+        华为另需关闭"应用启动管理-自动管理"并手动全开自启动/关联启动/后台活动，
+        以及关闭"设置-电池-更多电池设置-睡眠待机优化"；录制中不要手动按电源键熄屏。
+    【复验结果·11-30 12:07】用户按上述设置 + v2.0 做手动强制熄屏静态测试 21.6 分钟：
+        5 段（4×300s+95s）间隔全 1s 无缝，moov 完整、CRC 全通过、无 .exported 空文件。
+        上次 285s 空档 + 5s 残段问题消失，熄屏断录问题确认解决。
+
+===============================================================================
+附录 37 · v2.1（2026-11-30）· 无定位心跳记录
+===============================================================================
+    【起因】静态室内 GPS 无信号时字幕/内嵌记录仅 2~19 条/段，时间线稀疏。
+        用户要求强制写入「速度为0或无GPS/北斗信号」。
+    【实现】GpsLogger 新增 heartbeatTask（跑在本段 bg Handler，不额外起线程）：
+        每 2s 检查，距上次真实定位回调 >=1.9s 则写一条心跳：
+          - 内嵌记录：event=NO_GNSS，车速/坐标/海拔/方位写 0，
+            provider=none，时间源沿用卫星授时或系统时间；
+          - 明文 .srt：正文固定「速度为0或无GPS/北斗信号」；
+        真实定位一到立即刷新 lastWriteRealtimeMs，心跳自动让位，不干扰真实记录。
+        start() 启动心跳、stopAndEmbed() 先 removeCallbacks 再封口，避免段末脏写。
+        meta 增加 heartbeat= 说明行，app_version 升 v2.1。
+    【不变】FreeBox 格式/字段/CRC 算法完全不变，extract_embedded.py 无需改动。
+    【验证】BUILD SUCCESSFUL（10s）；模拟 2 条心跳 + 1 条真实定位，
+        回读 CRC 通过、3 条记录事件标记正确（NO_GNSS/NO_GNSS/真实定位）。
+        APK 269968 字节。
+    【注意】心跳不会伪造定位：坐标写 0 且 event=NO_GNSS，与真实 0 点可区分。
+        数据量：无信号 5 分钟约 150 条，每段 free box 约 30 KB，可忽略。
+    【实测·11-30 12:19】Dashcam  M 30 静态：字幕每 2s 一条心跳，300s 段 151 条，
+        末条覆盖到段尾；5 段内嵌 CRC 全通过，条数与字幕一致。心跳功能验证通过。
+    【发现】目录开头 3 个 3KB 空壳 .dat（无视频轨/无内嵌数据/mdat 200B），
+        系 v2.0 自愈在相机启动未就绪时封口空编码器所致。
+
+===============================================================================
+附录 38 · v2.2（2026-11-30）· 清除启动空壳段
+===============================================================================
+    【实现】DashcamService 新增 segmentStartRealtime（startOneSegment 里置位）。
+        recoverCamera() 封口前记录段起始时刻与 .dat/.srt 引用；封口后若
+        "启动 <2s 断连 且 文件 <50KB"（正常 1s 约 1MB）判定为空壳，
+        直接删除 .dat 与同名 .srt，并清理 previousVideo 指向，不留垃圾文件。
+    【验证】BUILD SUCCESSFUL（10s）；APK 270428 字节。
+    【说明】启动磨合期（约 19s）华为相机会连续断开重试 3 次，v2.2 后不再产生垃圾文件；
+        进入循环后段间隔 0~2s 持续稳定，属华为相机初始化特性，不影响正常录像。
+
+===============================================================================
+附录 39 · 未来改进备忘（2026-11-30 用户提出，暂不实施，记录在案）
+===============================================================================
+    用户明确指示："下次如果测试需要修改时（暂是不要修改，记录在案）"。
+    以下两条仅登记，当前 v2.2 代码不作任何改动。
+
+    【待办 1】交通方式自动向上修正，不向下回调
+        用户原话："对忘记选择或设置错误自动向上修正，但不向下回调，
+                   比如设置为步行，可速度达到30公里/小时等"。
+        语义：根据实测速度自动判断当前选择的交通方式是否偏低，若偏低则向上
+              修正（例如 步行 → 自行车 → 电动车 → 机动车）；一旦向上修正，
+              即使后来速度降回低速，也不再往回调。
+        目的：防止用户忘记选或选错模式时，碰撞检测灵敏度按偏低模式工作。
+        影响面（实施时评估）：
+          - Config.java travelMode() 当前为手动固定值，需增加"运行时修正值"。
+          - DashcamService 碰撞检测阈值读取处需改用修正后的模式。
+          - GpsLogger 上报车速时可触发修正判断，避免碰撞线程被定位阻塞。
+          - 修正动作建议写入内嵌数据 event（如 MODE_UP_2），便于事后追溯。
+          - 阈值需先定：步行/自行车/电动车/机动车各自的速度上界与滞回，
+            用户未给具体数值，实施前须确认。
+        注意：此改动会改变碰撞触发行为，属安全相关语义，实施后须真机复测。
+
+    【待办 2】主界面显示软件版本号
+        现状：版本号目前只写在"编制环境说明"弹窗文字里（v2.2），
+              主界面常驻区域看不到。
+        目标：在主界面（建议标题栏或底部状态行）常驻显示 "v2.2" 之类版本号，
+              便于确认手机里装的是哪一版。
+        影响面（实施时评估）：
+          - MainActivity.java UI 构建处增加 TextView，版本号取自 BuildConfig.VERSION_NAME
+            或 build.gradle versionName，避免多处硬编码漏改。
+          - 注意与现有自适应布局兼容，不要挤掉录像状态醒目显示。
+
+===============================================================================
+附录 40 · v2.3（2026-12-01）· 状态真实性 / 空转退出 / 单实例 / 速度提档
+===============================================================================
+    【改动 1 · 录像状态真实性】
+        原：isRunning() 为真即显示"正在录像"，夜间相机起不来时误导。
+        现：新增 realRecording（相机会话 onConfigured 成功后置真，releaseCamera 置假）；
+        Dashboard 三态显示：●正在录像（红闪）/ ◐服务驻留·未出帧（黄）/ ○未录像（灰）。
+        releaseCamera() 里已统一置假，避免首段成功后永久为真导致空转退出失效。
+
+    【改动 2 · 驻留空转 15 分钟自动退出】
+        看门狗（60s 周期，穿透 Doze）每次检查：
+        !realRecording 且 (now - max(lastFrameElapsed, serviceStartElapsed)) >= 15min
+        → 自动 stopAll() 释放驻留，通知 + Toast 提示"相机长时间无法出帧"。
+        计时基准只在真正出帧时刷新；正常切段的 600ms 空窗不会误触发。
+
+    【改动 3 · 单实例检测（含同包名旧版本）】
+        新增 InstanceGuard.java：
+        - 文件独占锁：私有目录 .instance.lock，进程存活持锁，被杀自动释放；
+          同包名不同版本共享私有目录，旧版未退也能挡住。
+        - 运行服务扫描：ActivityManager.getRunningServices 查本包名 DashcamService。
+        Service.onCreate 抢锁失败即 instanceDenied + stopSelf；
+        MainActivity.startCam 检测到已在跑则只刷新状态，不重复启动。
+        【局限】厂商"应用分身/双开"隔离包名与目录，属另一应用实例，无法跨分身检测。
+
+    【改动 4 · 速度自动提档（用户 11:18 指令）】
+        规则：时速 > 38km/h 自动提档为汽车，只升不降；其他档位间不自动转换。
+        - GpsLogger 增 SpeedListener，定位回调用 l.getSpeed()*3.6 上报车速。
+        - DashcamService.onSpeedSample()：超阈值且当前非汽车 → effectiveTravelMode=CAR，
+          重建 CrashDetector 让汽车档阈值立即生效，通知 + Toast 提示。
+        - 提档状态存 effectiveTravelMode，切段/界面显示/碰撞报告均取实际档位。
+        - 仅提碰撞检测档位，不改录像参数。
+    【验证】BUILD SUCCESSFUL；APK 338650 字节，签名有效；
+        classes2.dex 含 InstanceGuard/onSpeedSample/effectiveTravelMode/v2.3/38km/h。
+    【注意】本版未改录制格式与 FreeBox 结构，extract_embedded.py / analyze_dashcam.py 照常可用。
+
+================================================================================
+附录 41 · v2.4 删除开机自启与插电自启（用户 2026-12-01 12:11 指令）
+--------------------------------------------------------------------------------
+用户要求删除「开机自动启动」「插电自动启动」两项功能，杜绝装新版/开机/插电后
+程序自动进入录像。实施如下（彻底删除，非仅默认关闭）：
+
+    【删除的文件】
+        BootReceiver.java      —— 开机/重启/覆盖安装自启广播接收器，整类删除
+        ChargeJobService.java  —— 插电自启 JobService，整类删除
+
+    【AndroidManifest.xml】
+        - 删除权限 RECEIVE_BOOT_COMPLETED
+        - 删除 <receiver .BootReceiver> 及其 BOOT_COMPLETED / QUICKBOOT_POWERON /
+          MY_PACKAGE_REPLACED 三个 intent-filter
+        - 删除 <service .ChargeJobService>
+
+    【Config.java】
+        - 删除 K_AUTO_BOOT / K_AUTO_POWER 常量
+        - 删除 autoBoot()/setAutoBoot()/autoPower()/setAutoPower()
+
+    【MainActivity.java】
+        - 删除 cbBoot / cbPower 两个 CheckBox 及保存逻辑
+        - saveConfig() 中删除 ChargeJobService.schedule(this)
+        - 免责声明第5条「通电自启」改为「需固定安装」
+        - 说明第5条改为：本版已删除两项自启，须手动点「启动」才录；
+          国产 ROM 仍须允许「后台运行」以免录像中被冻结
+        - 版本说明加 v2.4 条目，版本号 v2.4
+
+    【build.gradle】versionCode 24 / versionName '2.4'
+
+    【验证】BUILD SUCCESSFUL；APK 271728 字节，签名有效。
+        DEX 中 BootReceiver/ChargeJobService/autoBoot/autoPower/
+        MY_PACKAGE_REPLACED/BOOT_COMPLETED/JobScheduler 全部为 False（已清除）；
+        Manifest 中相应权限/组件全部为 False；
+        核心功能 InstanceGuard/isRealRecording/onSpeedSample/NO_GNSS/WJDASH01 均在。
+
+    【保留的后台机制（非自启，用户未要求删除）】
+        - Watchdog 系统闹钟：只检测/自愈已在运行的录像，ACTION_WATCHDOG 不会
+          主动开录（checkWatchdog 中 !running 即 return）。
+        - START_STICKY：服务被系统强杀后重建，intent==null 会被当作 ACTION_START。
+          此为"自动进入录像"第三条潜在路径，本次用户指令仅删两项自启，故未改，
+          登记在案待用户决定。
+    【注意】录制格式与 FreeBox 结构未变，extract_embedded.py / analyze_dashcam.py 照常可用。
+
+================================================================================
+附录 42 · 自启动版本留存为专机专用分支 v2.4Z（用户 2026-12-01 13:34 指令）
+--------------------------------------------------------------------------------
+用户要求把有开机/插电自启的版本单独留存，供固定车辆专用手机使用。
+本通用版工程（DashCamOffline，v2.4）不作任何改动；另建独立分支：
+
+    【分支目录】DashCamOffline-Zhuanji/
+    【APK】离线行车记录仪-专机版-v2.4Z.apk（273264 字节）
+    【源码包】DashCamOffline-专机版-源码包.zip
+    【说明】专机版说明-开机插电自启.txt（安装/设置/回滚步骤）
+    【版本】versionCode 25 / versionName 2.4Z；桌面名「离线行车记录仪·专机版」
+
+    相对 v2.4 恢复的内容：
+        BootReceiver.java / ChargeJobService.java（取自 v2.2 备份源码包）
+        Manifest：RECEIVE_BOOT_COMPLETED 权限 + BootReceiver（三个 action）
+                  + ChargeJobService 服务
+        Config：K_AUTO_BOOT / K_AUTO_POWER + autoBoot()/setAutoBoot()/
+                autoPower()/setAutoPower()，默认 true
+        MainActivity：两个自启勾选框 + 保存时 ChargeJobService.schedule(this)
+                      + 进入界面时刷新一次监听
+        GpsLogger：内嵌 meta 的 app_version 标为 v2.4Z专机版（便于区分录像来源）
+        免责声明/版本说明/使用说明第5条同步改为专机版描述
+        START_STICKY 重建路径保留（专机场景下符合预期）
+
+    【验证】BUILD SUCCESSFUL；apksigner 签名有效且与 v2.4 通用版同证书；
+        Manifest v2.4Z / 25，自启权限/接收器/服务齐全；
+        DEX 中 BootReceiver/ChargeJobService/autoBoot/autoPower/JobScheduler 均在；
+        核心 InstanceGuard/isRealRecording/onSpeedSample/NO_GNSS/WJDASH01 均在；
+        通用版 v2.4（24）源码与 APK 未改动。
+    【待真机验证】专机版开机/插电自启的实际触发尚未实测，需装到固定车辆手机后验证。
+    【回滚】卸载专机版 → 重装 v2.4 通用版 APK 即可（卸载前先导出重要录像）。
+
+================================================================================
+附录 43 · v2.5 黑匣子数据 / 界面 / 碰撞档位（用户 2026-12-02 07:38 指令）
+--------------------------------------------------------------------------------
+用户 5 条指令，逐条落实：
+
+  【1】用户确认华为/小米夜晚静置均无自启 → 静置测试结案，不改代码。
+       START_STICKY 第三条路径实测未触发，登记结案（报告 13.1）。
+
+  【2】内嵌数据升级为汽车黑匣子
+       新增 BlackBox.java：TYPE_ACCELEROMETER + TYPE_LINEAR_ACCELERATION +
+       TYPE_GYROSCOPE，SENSOR_DELAY_GAME；随录像服务启停，未录像不注册、不耗电。
+       FreeBox.FIELD_LINE 由 20 字段扩为 29 字段（末尾追加，前 20 顺序不变）：
+         accX|accY|accZ|linX|linY|linZ|gyroZ|accMag|impact
+       全部有符号；linX/Y/Z 与 impact 在急刹/撞击时为负值（用户特别要求）。
+       buildRecord 增加 BlackBox.Snap 参数，保留旧重载（新字段填 0）。
+       GpsLogger 每条记录（定位/心跳/碰撞）附带快照；markCrash 导出碰撞前
+       最多 3 秒高频波形到 meta 区 impact_trace= 行（relMs 相对碰撞时刻）。
+       meta 修正：segment_start_beijing → segment_end_beijing（澄清原值实为
+       封口时刻），另补 segment_begin_beijing（取首条记录北京时间）。
+       app_version=v2.5；GpsLogger 顶部 WJDASH_EMBEDDED_DATA v2.5。
+       extraMeta 增 collision_mode=（档位中文名）、blackbox=on。
+       PC 端 extract_embedded.py：按 meta 的 fields= 行动态识别字段数
+       （旧 20 / 新 29），旧录像照常提取；碰撞波形另导出 XXX_碰撞波形.csv。
+
+  【3】主界面首显版本号与更新日期
+       MainActivity 加 APP_VERSION="2.5" / APP_DATE="2026-12-02" 常量，
+       标题下常驻 TextView「版本 v2.5 · 更新日期 2026-12-02」；
+       免责声明版本行同步。
+
+  【4】碰撞记录只区分档位、不注明是否提速
+       彻底移除 v2.3 速度自动提档：删 SPEED_UPGRADE_KMH、effectiveTravelMode
+       字段与 getter、onSpeedSample、SpeedListener 接口与构造参数、提档 Toast。
+       startCrashDetector 与事件报告一律用 cfg.travelMode()；
+       主界面「碰撞模式」只显示档位名，去掉「超38km/h自动提档」括号说明。
+       此举同时消解 12.4 的「记录写步行、实际用汽车阈值」不一致。
+
+  【5】取消录像画面自检
+       删主界面「录像画面自检（查是否只有音频）」按钮与 checkVideoHealth()；
+       checkPerms 里的「视频轨自检」行删除，状态行改称「视频轨状态」。
+       保留 DashcamService 每段封口的 VideoProbe 自动检测（自动切兼容模式，
+       属录制保护，非自检入口）。
+
+  【版本】versionCode 26 / versionName '2.5'；APK 273996 字节。
+  【验证】BUILD SUCCESSFUL；签名有效；DEX 含 BlackBox/accX/linX/gyroZ/
+       accMag/impact/impact_trace/segment_begin_beijing/collision_mode；
+       checkVideoHealth/effectiveTravelMode/onSpeedSample/SpeedListener 全清除。
+       录制格式与 CRC32/free box 布局未变；PC 脚本旧 20 字段回归通过。
+  【待真机验证】黑匣子 29 字段与负值加速度、碰撞波形尚未路测，需装 v2.5
+       录一段后跑 extract_embedded.py 确认；碰撞波形需一次实际触发。
+
+================================================================================
+附录 44 · v2.6 三条指令（用户 2026-12-02 08:37 指令）
+--------------------------------------------------------------------------------
+  【1】澄清上版理解偏差：用户原意「不显示提速说明、但保留自动提档」。
+       恢复 v2.3 提档逻辑：SPEED_UPGRADE_KMH=38、effectiveTravelMode、
+       onSpeedSample()、GpsLogger.SpeedListener 实时车速回调；超阈值视为
+       汽车场景、只升不降，重建 CrashDetector 让阈值立即生效。
+       与 v2.3 差别：全程静默，不弹 Toast、不改通知、不写任何说明文字。
+       主界面「碰撞模式」/ meta 的 collision_mode= / 事件报告 describe()
+       一律只显示当前档位名。源码与 DEX 中「提档/提速/38km/h」字样全部清除。
+       stopAll()/onDestroy() 复位 effectiveTravelMode=-1，主界面回到设置档位。
+
+  【2】手机方向改变入黑匣子（v2.5 只有 gyroZ，不足以表征方向改变）
+       BlackBox.java 增 TYPE_ROTATION_VECTOR → getRotationMatrixFromVector +
+       getOrientation 求方位角/俯仰/横滚；无该传感器时用加速度近似俯仰/横滚，
+       方位角记 ORI_NA=-999。传感器仍随录像服务启停。
+       FreeBox.FIELD_LINE 29 → 35，末尾追加：
+         gyroX|gyroY|azimuth|pitch|roll|oriDelta
+       oriDelta = 相对上一条记录的方向变化量（度，三轴角差模，±180 环绕归一化）。
+       Snap 增 6 字段；buildRecord 格式串扩为 35 占位符/35 参数，bb=null 兜底
+       方位角写 -999。碰撞波形 impact_trace 保持 8 列不变，碰撞瞬间方向角由
+       该段 CRASH_ 记录承载。前 29 字段顺序不变。
+       GpsLogger 增 orientation= 说明行；app_version=v2.6；
+       WJDASH_EMBEDDED_DATA v2.6。
+       extract_embedded.py 仍按 fields= 动态识别，20/29/35 字段回归通过，
+       增 ORIENT_FIELDS 常量；analyze_dashcam.py 不依赖字段数，无需改。
+
+  【3】撞击事件封存加固（核心已有，补两个会丢证据的缺口）
+       核实无误部分：enforceLimit() 只删普通目录文件（Events 子目录跳过）；
+       releaseCamera() 先写 free box 再返回，handleCrash 之后才复制，
+       封存的 .dat 含完整内嵌数据；复制后立即 startOneSegment() 恢复录像。
+       缺口 A：Storage.enforceEventLimit(MAX_EVENTS=20) 会删最旧事件目录
+               → 删除该调用与方法/常量，事件目录永久保留，需手动导出/清理。
+       缺口 B：原只封存「撞击前」（当前段+前一段），撞击后首段留在普通目录
+               会被循环覆盖 → 新增 pendingEventDir / postCrashVideo 字段；
+               handleCrash 记录事件目录与新段，releaseCamera() 在 free box 写完
+               且 VideoProbe 之后调用 Storage.copyIntoEvent() 补进同一事件目录。
+               copyIntoEvent 沿用 isCompleteVideo()，不新建目录、不覆盖同名、
+               不删任何文件。事件报告与说明文案同步改写。
+
+  【版本】versionCode 28 / versionName '2.6'；APK 275844 字节。
+  【验证】两版 BUILD SUCCESSFUL；apksigner 有效且同证书；DEX 方向字段/
+       提档恢复符号/封存加固符号齐全，「提档/提速」字符串为 0；
+       Manifest 通用版自启组件 0、专机版 4。
+       运行时实测 FreeBox.buildRecord：FIELD_LINE 35、带快照 35 列、
+       末尾 6 值正确、bb=null 方位角 -999.0 → PASS。
+  【待真机验证】35 字段方向数据、撞击后首段封存、静默提档行为。
+
+================================================================================
+附录 45 · v2.7 碰撞误报抑制（用户 2026-12-02 08:55 指令）
+--------------------------------------------------------------------------------
+【问题】用户指出阈值过低引起误报、可能产生空间占用，并点名两个场景：
+        「刚开程序阶段手机还没有稳定状态」「关闭程序阶段手机拿下来的动作」，
+        希望「对过于频繁的触发设置自降阈值以应对」。
+        语义按「自动钝化 / 临时提高有效阈值（降低灵敏度）」实现 —— 数值阈值
+        真的降低只会让误报更多，已向用户说明。
+【空间量化】第十二节实测 1080p 7Mbps×300s ≈ 260~300MB/段；一次误报封存
+        「当前段+前一段」两段 ≈ 260~500MB；而 v2.6 起事件目录永久保留不自动
+        删除，旧冷却仅 3~5 秒，连发误报会迅速吃满存储。
+        解法：不事后删事件（用户要求不予覆盖），而是从源头不派发 → 不封存 → 0 字节。
+
+【改动文件】
+  CrashDetector.java（重写判定层，五层抑制）：
+    ① 稳定基线：扰动 EMA = EMA*0.92 + (delta>=quietLine?1:0)*0.08；
+       EMA>0.35 判「手机未稳定」→ armed=false 不派发；平稳 2.5s 后 armed=true。
+       quietLine = max(3.0, baseThreshold*0.5)，随档位自适应，避免颠簸载体
+       （自行车/电动车）因正常路面振动长期不解锁。
+    ①-b 延迟确认窗：中等冲击不立即派发，pendingSince 记 200ms；窗内后续扰动
+       帧 >=2 → 判装夹/取下动作取消；无扰动 → 孤立冲击补发。
+       此层由空跑仿真发现并补上：旧逻辑在「平稳突然转持续晃动」时第一帧误报。
+    ② 启动最长等待 20s：forceArmed 只强制解锁一次，之后仍受稳定基线约束，
+       避免手持未固定时检测永久失效。
+    ③ 强冲击直通：delta >= baseThreshold*2.2 不受稳定基线/钝化阈值限制，
+       且跳过确认窗立即派发，保证真实事故不被事故后余震取消。
+    ④ 频繁触发自适应钝化：60s 环形窗口（32 槽）内候选 >=4 次 →
+       dullIndex 升一档，DULL_FACTORS={1.0,1.6,2.2,2.8}（封顶），
+       冷却每档 +4s；90s 无候选逐档回落至用户设定值。
+       候选含「被抑制的」，故稳定晃动也会推动钝化。
+    附：COOLDOWN 由 {3000,4000,5000,4000} 改 {12000,14000,16000,14000}。
+    guardStatus() 输出 stable/dull/effTh/cand60s/pending/suppressed/dispatched；
+    setMode(int) 动态切档复用实例、不重建（保留会话状态）。
+  DashcamService.java：
+    onSpeedSample 改用 crash.setMode(MODE_CAR)，不再重建检测器；
+    crash 字段加 volatile；handleCrash 事件报告增「误报抑制：」+ guardStatus()；
+    extraMeta 增 crash_guard=stable_gate+strong_pass+adaptive_dull+cooldown12s。
+  Storage.java：eventsText() 事件目录 >=2GB 追加「建议导出后手动清理」提示，
+    只提示不删除；类注释同步。
+  MainActivity.java：APP_VERSION=2.7；版本历史增 v2.7 条目（含漏记风险披露）；
+    修正说明第 7 条 v2.6 已作废的「最多保留 20 个事件」旧文案。
+  GpsLogger.java：app_version=v2.7（WJDASH_EMBEDDED_DATA v2.6 保持 —— 数据
+    格式未变，字段数仍 35，PC 脚本按 fields= 行动态识别，不受影响）。
+  build.gradle：versionCode 30 / versionName 2.7；APK 350578 字节。
+
+【空跑仿真】碰撞误报抑制-仿真验证.py（同参数逐行复现 Java 逻辑，非字节码执行）
+    第一版 FAIL：场景2 收车取下仍封存 1 次 → 补 ①-b 后 PASS。
+    结果：启动装夹 0（旧2）、收车取下 0（旧2）、真实撞击 1（不漏）、
+          支架松动 2（旧15）、钝化状态下真撞击 3（旧16）；
+          合计 6 次 vs 36 次，估算省约 11.4GB。详见报告第十五节。
+
+【验证】BUILD SUCCESSFUL；apksigner 有效且同证书；DEX 中 guardStatus/setMode/
+    DULL_FACTORS/CONFIRM_MS/STRONG_FACTOR/crash_guard/app_version=v2.7 均在；
+    「提档/提速/38km/h/自动提档/不再按车速/最多保留 20 个事件」均为 0；
+    javap -p -constants 回读编译产物常量与方法签名正确；
+    extract_embedded.py 20/29/35 字段回归通过、全批 21 段 CRC 通过；
+    Manifest 通用版自启组件 0 处。
+【风险与取舍】持续剧烈晃动环境下可能漏记中等强度冲击（仅强冲击直通保证）；
+    钝化升到 2.8× 后需 90s 无候选才逐档回落；事件目录只提示不删除；
+    仿真非真机，需一次路测确认。
+【设定入口】全部参数集中在 CrashDetector.java 顶部常量区，改完重编两版即可。
+【回滚】装回 v2.6 通用版 APK（历史备份另有 v2.2）；或设置里关闭碰撞检测。
+
+
+【附录 46】v2.8 大幅提高碰撞阈值（2026-12-02 09:25 用户纠偏）
+  【用户纠偏】「自降阀值」本意是「提高阀值」（数值提高=灵敏度降低）；
+    撞击是小概率事件，平时不该触发；真撞击时①记录中断→不会产生覆盖，
+    ②失控续录→撞击前后段已封存进独立 Events 目录（不参与覆盖、不自动删），
+    证据本来就不会被覆盖掉。故「大幅提升阈值」是首选。
+  【事实核对】回读 Storage.java（本版未改）：saveCrashEvent 只在 isCompleteVideo
+    时复制当前段+前一段进 Events；copyIntoEvent 补撞击后首段；enforceLimit 只删
+    普通文件、遇子目录 skip，Events 永不参与循环覆盖；v2.6 起已取消事件自动删除。
+    用户两种情形的推理与代码一致。
+  【首选手段】CrashDetector.java THRESHOLD[][] 整体 ×约 2.5：
+    汽车 {8,12,18}→{20,30,45} / 电动车 {12,18,26}→{30,45,65} /
+    自行车 {14,20,30}→{35,50,72} / 步行 {10,15,22}→{25,38,55}；
+    默认汽车·中 30 m/s²。装夹 15~25 / 取下 10~20 / 支架松动 18 全部够不着
+    → 连候选都不是 → 0 派发、0 封存、0 字节。
+  【关键修正】强冲击直通线与基础阈值解耦：删 STRONG_FACTOR(×2.2)，
+    改 STRONG_ABS_DELTA=40.0f（只随钝化倍数放大、不随基础阈值放大）
+    + HARD_ABS_DELTA=70.0f 绝对直通。否则阈值 30 会把直通线抬到 66，
+    真撞击（仿真 45）反被挡 → 漏报。
+  【保留兜底】v2.7 五层抑制与 12/14/16/14s 冷却全部保留；平时不产生候选，
+    钝化档位长期 0，真撞击来时直通线停在最低值，记录更可靠。
+  【留痕】guardStatus() 增 strongTh=；meta 改
+    crash_guard=high_threshold+stable_gate+strong_pass+adaptive_dull+cooldown12s；
+    app_version=v2.8；WJDASH_EMBEDDED_DATA 仍标 v2.6（字段数仍 35）。
+    MainActivity 免责声明版本历史增 v2.8 条目、说明第 7 条改写；
+    DEX 中「2.2 倍 / STRONG_FACTOR / 提档 / 提速 / 38km/h / 最多保留 20 个事件」为 0。
+  【空跑仿真】碰撞误报抑制-仿真验证.py 改为 8 场景 + v2.7/v2.6 对照 + HARD 静态校验：
+    装夹/取下/支架松动 0、真实撞击 45 为 1、孤立中等撞击 35 为 1、
+    极端连续冲击 50 为 2、极端真撞击 80 为 1；合计 v2.8 6 / v2.7 14 / v2.6 53，
+    估算相对 v2.6 省约 17.9GB。结论 PASS。详见报告第十六节。
+  【验证】BUILD SUCCESSFUL；apksigner v2 有效、同证书 b60fe9e0…d18；
+    aapt badging 32/2.8；javap -p -constants 回读 STRONG_ABS_DELTA=40.0f /
+    HARD_ABS_DELTA=70.0f 等正确（STRONG_FACTOR 已删）；DEX 新旧字样校验通过；
+    APK 内容清单两版一致（22 条目）；Manifest 自启组件 0 处。
+  【风险】轻微/中等冲击可能不再记录（明确取舍）；极端连续冲击仍先封存 2 次；
+    事件目录只提示不删除；仿真非真机，需一次路测确认。
+  【设定入口】THRESHOLD[][] 与 STRONG_ABS_DELTA / HARD_ABS_DELTA 均在
+    CrashDetector.java 顶部常量区，改完重编两版；详见 v2.8-阈值上调说明.txt。
+  【回滚】新建文件夹/历史版本/ 内留存 v2.7 两版 APK；或改回 THRESHOLD 与
+    `delta >= baseThreshold * 2.2f` 重编；或设置里关闭碰撞检测。
