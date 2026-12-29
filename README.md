@@ -1,6 +1,12 @@
 # 离线行车记录仪（WJ DashCam）
 
+![功能一览](docs/preview.png)
+
 一台闲置安卓手机 + 自研 APK，做成真正**不联网、不上传**的行车记录仪。当前版本 v2.8（2026-12-02）。
+
+> **不想自己编译？** 到 [Releases](../../releases) 直接下载通用版 `WJ-DashCam-v2.8-offline.apk`（约 273 KB，无 INTERNET 权限），装到安卓 8.0+ 手机即可使用。专机版（针对特定机型调优）另见 Release 说明。
+
+An offline dashcam built from a spare Android phone + self-developed APK. No Internet permission, no uploads. GPS/BeiDou satellite time, 35-field black-box data embedded in MP4, collision event preservation.
 
 > 这是个人业余非商业作品，面向愿意自己动手折腾的人。如果你只是想要一台稳定、有售后的记录仪，请优先选择正规商品。
 
@@ -83,6 +89,11 @@ WJDASH01 魔术头 + version / flag / metaLen / recCount / CRC32 + meta 文本 +
 - 误报抑制脚本是同参数逻辑复现，**不是真机字节码执行**；真机表现仍需实测。
 - 国产 ROM 可能需要手动允许后台运行，否则熄屏后会被系统停录。
 - `Events/` 不自动删除，空间需自行导出后清理。
+
+## 关键词 / Keywords
+
+离线行车记录仪、安卓行车记录仪、不联网记录仪、GPS 授时、北斗授时、黑匣子、碰撞检测、误报抑制、Camera2、MediaCodec、本地视频分析
+offline dashcam, Android dashcam, no-internet recorder, GPS time, BeiDou, black box, collision detection, embedded MP4 metadata, Camera2, MediaCodec
 
 ## 许可
 
